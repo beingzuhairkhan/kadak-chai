@@ -2,6 +2,8 @@ import { getHeapStatistics } from 'node:v8';
 
 const MAX_HEAP_USAGE_RATIO = 0.85;
 
+export const MODERATION_CLAIM_LEASE_MS = 10 * 60 * 1000;
+
 export type RedisFailureKind = 'oom' | 'unavailable' | 'timeout' | 'other';
 
 export function isHeapPressure(

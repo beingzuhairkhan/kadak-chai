@@ -99,6 +99,12 @@ export class Entry {
   aiProcessedAt?: Date | null;
 
   @Prop({ type: Date, default: null })
+  aiProcessingAt?: Date | null;
+
+  @Prop({ type: String, default: null })
+  aiProcessingToken?: string | null;
+
+  @Prop({ type: Date, default: null })
   reviewedAt?: Date | null;
 
   @Prop({ type: String, trim: true, default: null })
@@ -119,6 +125,7 @@ export class Entry {
 
 export const EntrySchema = SchemaFactory.createForClass(Entry);
 EntrySchema.index({ status: 1, createdAt: -1 });
+EntrySchema.index({ status: 1, aiProcessedAt: 1, aiProcessingAt: 1, _id: 1 });
 EntrySchema.index({ category: 1, createdAt: -1 });
 EntrySchema.index({ createdAt: -1 });
 EntrySchema.index({ publicId: 1 }, { unique: true });

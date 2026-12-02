@@ -7,12 +7,17 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { Job, Queue, Worker } from 'bullmq';
+import { randomUUID } from 'node:crypto';
 import Redis from 'ioredis';
 import { Model } from 'mongoose';
 import { AiService } from '../ai/ai.service';
 import { RunnerResult } from '../ai/runner';
 import { Entry, EntryDocument } from '../entries/entry.schema';
-import { classifyRedisFailure, isHeapPressure } from './moderation.utils';
+import {
+  classifyRedisFailure,
+  isHeapPressure,
+  MODERATION_CLAIM_LEASE_MS,
+} from './moderation.utils';
 
 const QUEUE_NAME = 'story-moderation';
 const ENQUEUE_TIMEOUT_MS = 1500;
@@ -141,12 +146,25 @@ export class ModerationService implements OnModuleInit, OnModuleDestroy {
       return false;
     }
 
+    const queue = this.queue;
     try {
-      await withTimeout(
-        this.queue.add('moderate-story', { entryId }, { jobId: entryId }),
+      return await withTimeout(
+        (async () => {
+          const existingJob = await queue.getJob(entryId);
+          if (existingJob) {
+            const state = await existingJob.getState();
+            if (state === 'completed' || state === 'failed') {
+              await existingJob.remove();
+            } else {
+              return true;
+            }
+          }
+
+          await queue.add('moderate-story', { entryId }, { jobId: entryId });
+          return true;
+        })(),
         ENQUEUE_TIMEOUT_MS,
       );
-      return true;
     } catch (error) {
       this.logThrottled(
         `enqueue-${classifyRedisFailure(error)}`,
@@ -203,72 +221,142 @@ export class ModerationService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async processJob(job: Job<ModerationJobData>) {
+    return this.processPendingEntry(job.data.entryId);
+  }
+
+  async processInline(entryId: string) {
+    return this.processPendingEntry(entryId);
+  }
+
+  private async processPendingEntry(entryId: string) {
     if (isHeapPressure()) {
-      throw new Error('Worker deferred moderation due to heap pressure.');
+      throw new Error('Moderation deferred due to heap pressure.');
     }
 
-    const entry = await this.entryModel.findById(job.data.entryId).exec();
-    if (!entry) return { skipped: 'entry_missing' };
-    if (
-      (entry.status === 'approved' || entry.status === 'rejected') &&
-      entry.aiProcessedAt
-    )
-      return { skipped: 'already_finalized' };
-    if (entry.status !== 'pending_review') {
-      return { skipped: 'entry_not_pending' };
-    }
-
-    const pendingFilter = {
-      _id: entry._id,
-      status: 'pending_review' as const,
-      aiProcessedAt: null,
-    };
-    const claimResult = await this.entryModel
-      .updateOne(
-        { ...pendingFilter, aiAttempts: entry.aiAttempts },
-        { $inc: { aiAttempts: 1 } },
+    const claimAt = new Date();
+    const claimToken = randomUUID();
+    const staleBefore = new Date(claimAt.getTime() - MODERATION_CLAIM_LEASE_MS);
+    const entry = await this.entryModel
+      .findOneAndUpdate(
+        {
+          _id: entryId,
+          status: 'pending_review',
+          aiProcessedAt: null,
+          $or: [
+            { aiProcessingAt: null },
+            { aiProcessingAt: { $lt: staleBefore } },
+          ],
+        },
+        {
+          $set: { aiProcessingAt: claimAt, aiProcessingToken: claimToken },
+          $inc: { aiAttempts: 1 },
+        },
+        { new: true },
       )
       .exec();
-    if (!claimResult.modifiedCount) return { skipped: 'entry_changed' };
+    if (!entry) return { skipped: 'entry_missing_or_claimed' };
 
-    let result: RunnerResult;
     try {
-      result = await this.aiService.analyzeStory(entry.story);
+      let result: RunnerResult;
+      try {
+        result = await this.aiService.analyzeStory(entry.story);
+      } catch {
+        throw new Error('AI moderation attempt failed.');
+      }
+
+      const claimFilter = {
+        _id: entry._id,
+        status: 'pending_review' as const,
+        aiProcessedAt: null,
+        aiProcessingToken: claimToken,
+      };
+
+      if (!result.ok) {
+        if (
+          result.errors.some((failure) =>
+            TRANSIENT_AI_FAILURES.has(failure.kind),
+          )
+        )
+          throw new Error('AI moderation provider is temporarily unavailable.');
+
+        const update = await this.entryModel
+          .updateOne(claimFilter, {
+            $set: {
+              aiError: result.summary.slice(0, 500),
+              aiProcessingAt: null,
+              aiProcessingToken: null,
+            },
+          })
+          .exec();
+        if (!update.modifiedCount) {
+          await this.clearClaim(entry._id, claimToken);
+          return { skipped: 'claim_lost' };
+        }
+        return { status: 'pending_review' };
+      }
+
+      const update = await this.entryModel
+        .updateOne(claimFilter, {
+          $set: {
+            status: result.data.decision,
+            category: result.data.category,
+            caption: result.data.caption,
+            rejectionReason:
+              result.data.decision === 'rejected' ? result.data.reason : null,
+            aiDecision: result.data.decision,
+            aiReason: result.data.reason,
+            aiCategory: result.data.category,
+            aiCaption: result.data.caption,
+            aiProvider: result.provider,
+            aiModel: this.getModelName(result.provider),
+            aiRaw: result.raw.slice(0, 2000),
+            aiLatencyMs: result.latencyMs,
+            aiProcessedAt: new Date(),
+            aiError: null,
+            aiProcessingAt: null,
+            aiProcessingToken: null,
+          },
+        })
+        .exec();
+      if (!update.modifiedCount) {
+        await this.clearClaim(entry._id, claimToken);
+        return { skipped: 'claim_lost' };
+      }
+      return { status: result.data.decision };
+    } catch (error) {
+      await this.clearClaim(
+        entry._id,
+        claimToken,
+        'AI moderation attempt failed; it can be retried.',
+      );
+      throw error;
+    }
+  }
+
+  private async clearClaim(
+    entryId: EntryDocument['_id'],
+    claimToken: string,
+    aiError?: string,
+  ) {
+    try {
+      await this.entryModel
+        .updateOne(
+          { _id: entryId, aiProcessingToken: claimToken },
+          {
+            $set: {
+              ...(aiError ? { aiError } : {}),
+              aiProcessingAt: null,
+              aiProcessingToken: null,
+            },
+          },
+        )
+        .exec();
     } catch {
-      throw new Error('AI moderation attempt failed.');
+      this.logThrottled(
+        'release-claim',
+        'Could not clear moderation claim; it will expire automatically.',
+      );
     }
-
-    if (!result.ok) {
-      if (
-        result.errors.some((failure) => TRANSIENT_AI_FAILURES.has(failure.kind))
-      )
-        throw new Error('AI moderation provider is temporarily unavailable.');
-      await this.entryModel.updateOne(pendingFilter, {
-        $set: { aiError: result.summary.slice(0, 500) },
-      });
-      return { status: 'pending_review' };
-    }
-
-    await this.entryModel.updateOne(pendingFilter, {
-      $set: {
-        status: result.data.decision,
-        category: result.data.category,
-        caption: result.data.caption,
-        rejectionReason:
-          result.data.decision === 'rejected' ? result.data.reason : null,
-        aiDecision: result.data.decision,
-        aiReason: result.data.reason,
-        aiCategory: result.data.category,
-        aiCaption: result.data.caption,
-        aiProvider: result.provider,
-        aiModel: this.getModelName(result.provider),
-        aiRaw: result.raw.slice(0, 2000),
-        aiLatencyMs: result.latencyMs,
-        aiProcessedAt: new Date(),
-        aiError: null,
-      },
-    });
-    return { status: result.data.decision };
   }
 
   private getModelName(provider: ModerationProvider) {
